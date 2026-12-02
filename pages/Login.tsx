@@ -6,7 +6,20 @@ import { toast } from 'sonner';
 import { AuthSession } from '../types';
 import { useSession } from '../App';
 import { motion, AnimatePresence } from 'motion/react';
-import { Mail, Lock, Eye, EyeOff, Check, Clock, Calendar, Users, ArrowUpRight, MapPin, Smartphone, Sparkles } from 'lucide-react';
+import { Mail, Lock, Eye, EyeOff, Check, Clock, Calendar, Users, ArrowUpRight, MapPin, Smartphone, Sparkles, ShieldCheck, ArrowLeft, Copy, KeyRound } from 'lucide-react';
+import QRCode from 'qrcode';
+import { OtpInput } from '../components/OtpInput';
+import {
+  getSuperAdmin2FARecord,
+  saveSuperAdmin2FARecord,
+  generateTotpSecret,
+  buildOtpAuthUri,
+  formatSecretForDisplay,
+  encryptTotpSecret,
+  decryptTotpSecret,
+  verifyTotpCode,
+  getTotpRemainingSeconds,
+} from '../services/totp';
 
 // Custom high-fidelity Easy HR SVG Logo Component matching the user image
 export const EasyHRLogo = ({ className = "w-16 h-16", dark = false }: { className?: string; dark?: boolean }) => {
@@ -43,15 +56,138 @@ const Login = () => {
   const [rememberMe, setRememberMe] = useState(true);
   const [currentVectorIndex, setCurrentVectorIndex] = useState(0);
 
+  // Super Admin 2FA (Google Authenticator) state
+  const [authStep, setAuthStep] = useState<'credentials' | 'verify-2fa' | 'setup-2fa'>('credentials');
+  const [otpCode, setOtpCode] = useState('');
+  const [isVerifyingOtp, setIsVerifyingOtp] = useState(false);
+  const [copiedSecret, setCopiedSecret] = useState(false);
+  const [failedAttempts, setFailedAttempts] = useState(0);
+  const [lockoutUntil, setLockoutUntil] = useState<number | null>(null);
+  const [remainingSec, setRemainingSec] = useState(getTotpRemainingSeconds());
+  const [pendingSuperAdmin, setPendingSuperAdmin] = useState<{
+    email: string;
+    password: string;
+    secret: string;
+    qrDataUrl?: string;
+  } | null>(null);
+
   useEffect(() => {
     const timer = setInterval(() => {
       setCurrentVectorIndex((prev) => (prev + 1) % 3);
     }, 3000);
     return () => clearInterval(timer);
   }, []);
+
+  useEffect(() => {
+    if (authStep === 'credentials') return;
+    setRemainingSec(getTotpRemainingSeconds());
+    const interval = setInterval(() => {
+      setRemainingSec(getTotpRemainingSeconds());
+      if (lockoutUntil && Date.now() >= lockoutUntil) {
+        setLockoutUntil(null);
+        setFailedAttempts(0);
+      }
+    }, 1000);
+    return () => clearInterval(interval);
+  }, [authStep, lockoutUntil]);
   
   const navigate = useNavigate();
   const { login, systemLogo, systemName } = useSession();
+
+  const completeSuperAdminLogin = (adminEmail: string) => {
+    const session: AuthSession = {
+      userEmail: adminEmail,
+      isSuperAdmin: true,
+      userName: 'Super Admin',
+    };
+    setPendingSuperAdmin(null);
+    setPassword('');
+    setOtpCode('');
+    setAuthStep('credentials');
+    login(session);
+    toast.success('Welcome back, Super Admin!', {
+      description: 'Two-factor authentication verified.',
+    });
+    navigate('/admin');
+  };
+
+  const handleCancel2FA = () => {
+    setPendingSuperAdmin(null);
+    setOtpCode('');
+    setError('');
+    setFailedAttempts(0);
+    setLockoutUntil(null);
+    setAuthStep('credentials');
+  };
+
+  const handleVerifyOtp = async (codeOverride?: string) => {
+    const codeToVerify = (codeOverride ?? otpCode).replace(/\s+/g, '');
+    if (!pendingSuperAdmin || isVerifyingOtp) return;
+
+    if (lockoutUntil && Date.now() < lockoutUntil) {
+      const waitSec = Math.ceil((lockoutUntil - Date.now()) / 1000);
+      setError(`Too many invalid attempts. Please wait ${waitSec}s before trying again.`);
+      return;
+    }
+
+    if (codeToVerify.length !== 6) {
+      setError('Please enter the 6-digit code from Google Authenticator.');
+      return;
+    }
+
+    setError('');
+    setIsVerifyingOtp(true);
+
+    try {
+      const isValid = await verifyTotpCode(pendingSuperAdmin.secret, codeToVerify);
+      if (!isValid) {
+        const nextAttempts = failedAttempts + 1;
+        setFailedAttempts(nextAttempts);
+        if (nextAttempts >= 5) {
+          setLockoutUntil(Date.now() + 30_000);
+          setError('Too many invalid codes. Please wait 30 seconds before trying again.');
+        } else {
+          setError('Invalid Google Authenticator code. Please check your app and try again.');
+        }
+        setOtpCode('');
+        toast.error('Invalid Verification Code', {
+          description: 'The 6-digit Google Authenticator code did not match.',
+        });
+        return;
+      }
+
+      if (authStep === 'setup-2fa') {
+        const encryptedRecord = await encryptTotpSecret(
+          pendingSuperAdmin.email,
+          pendingSuperAdmin.password,
+          pendingSuperAdmin.secret
+        );
+        await saveSuperAdmin2FARecord(pendingSuperAdmin.email, encryptedRecord);
+        toast.success('Google Authenticator Activated!', {
+          description: '2FA is now enabled for your Super Admin account.',
+        });
+      }
+
+      completeSuperAdminLogin(pendingSuperAdmin.email);
+    } catch (err) {
+      console.error(err);
+      setError('Verification failed. Please try again.');
+    } finally {
+      setIsVerifyingOtp(false);
+    }
+  };
+
+  const handleCopySecret = async () => {
+    if (!pendingSuperAdmin?.secret) return;
+    try {
+      await navigator.clipboard.writeText(pendingSuperAdmin.secret);
+      setCopiedSecret(true);
+      toast.success('Setup key copied to clipboard');
+      setTimeout(() => setCopiedSecret(false), 2000);
+    } catch {
+      toast.error('Unable to copy key automatically');
+    }
+  };
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -59,19 +195,60 @@ const Login = () => {
     setIsLoggingIn(true);
 
     try {
+      const normalizedEmail = email.trim().toLowerCase();
+
       // Check Super Admin
-      if ((email === 'fapolok3@gmail.com' && password === 'Iamfapolok@1') || 
-          (email === 'admin@admin.com' && password === 'admin123')) {
-        const session: AuthSession = {
-          userEmail: email,
-          isSuperAdmin: true,
-          userName: 'Super Admin'
-        };
-        login(session);
-        toast.success('Welcome back, Super Admin!', {
-          description: 'You have full access to all system features.',
+      if ((normalizedEmail === 'fapolok3@gmail.com' && password === 'Iamfapolok@1') || 
+          (normalizedEmail === 'admin@admin.com' && password === 'admin123')) {
+        const record = await getSuperAdmin2FARecord(normalizedEmail);
+
+        if (record && record.enabled === false) {
+          completeSuperAdminLogin(normalizedEmail);
+          return;
+        }
+
+        if (record && record.enabled) {
+          const decryptedSecret = await decryptTotpSecret(record, password);
+          if (!decryptedSecret) {
+            setError('Unable to unlock 2FA configuration. Please verify your credentials.');
+            toast.error('2FA Configuration Error');
+            return;
+          }
+          setPendingSuperAdmin({
+            email: normalizedEmail,
+            password,
+            secret: decryptedSecret,
+          });
+          setOtpCode('');
+          setFailedAttempts(0);
+          setLockoutUntil(null);
+          setAuthStep('verify-2fa');
+          toast.info('Google Authenticator Required', {
+            description: 'Enter the 6-digit code from your authenticator app.',
+          });
+          return;
+        }
+
+        const newSecret = generateTotpSecret();
+        const otpUri = buildOtpAuthUri(normalizedEmail, newSecret, systemName || 'Easy HR');
+        const qrDataUrl = await QRCode.toDataURL(otpUri, {
+          width: 200,
+          margin: 2,
+          color: { dark: '#0F172A', light: '#FFFFFF' },
         });
-        navigate('/admin');
+        setPendingSuperAdmin({
+          email: normalizedEmail,
+          password,
+          secret: newSecret,
+          qrDataUrl,
+        });
+        setOtpCode('');
+        setFailedAttempts(0);
+        setLockoutUntil(null);
+        setAuthStep('setup-2fa');
+        toast.info('Setup Google Authenticator', {
+          description: 'Scan the QR code and enter the 6-digit code to continue.',
+        });
         return;
       }
 
@@ -384,84 +561,184 @@ const Login = () => {
               </motion.div>
             )}
 
-            <form onSubmit={handleLogin} className="space-y-5">
-              
-              {/* Email Address */}
-              <div className="space-y-1.5">
-                <label className="block text-xs font-bold uppercase tracking-wider text-slate-500">
-                  Email Address
-                </label>
-                <div className="relative">
-                  <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-400">
-                    <Mail className="w-4 h-4" />
+            {authStep === 'credentials' ? (
+              <form onSubmit={handleLogin} className="space-y-5">
+                
+                {/* Email Address */}
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-bold uppercase tracking-wider text-slate-500">
+                    Email Address
+                  </label>
+                  <div className="relative">
+                    <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-400">
+                      <Mail className="w-4 h-4" />
+                    </div>
+                    <input
+                      type="email"
+                      value={email}
+                      onChange={e => setEmail(e.target.value)}
+                      placeholder="Enter your email"
+                      required
+                      className="w-full h-11 pl-10 pr-3 py-2 bg-white/80 border border-slate-200/80 rounded-xl text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:bg-white transition-all"
+                    />
                   </div>
-                  <input
-                    type="email"
-                    value={email}
-                    onChange={e => setEmail(e.target.value)}
-                    placeholder="Enter your email"
-                    required
-                    className="w-full h-11 pl-10 pr-3 py-2 bg-white/80 border border-slate-200/80 rounded-xl text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:bg-white transition-all"
-                  />
                 </div>
-              </div>
 
-              {/* Password */}
-              <div className="space-y-1.5">
-                <label className="block text-xs font-bold uppercase tracking-wider text-slate-500">
-                  Password
-                </label>
-                <div className="relative">
-                  <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-400">
-                    <Lock className="w-4 h-4" />
+                {/* Password */}
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-bold uppercase tracking-wider text-slate-500">
+                    Password
+                  </label>
+                  <div className="relative">
+                    <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-400">
+                      <Lock className="w-4 h-4" />
+                    </div>
+                    <input
+                      type={showPassword ? "text" : "password"}
+                      value={password}
+                      onChange={e => setPassword(e.target.value)}
+                      placeholder="Enter your password"
+                      required
+                      className="w-full h-11 pl-10 pr-10 py-2 bg-white/80 border border-slate-200/80 rounded-xl text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:bg-white transition-all"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword(!showPassword)}
+                      className="absolute inset-y-0 right-0 pr-3 flex items-center text-slate-400 hover:text-slate-600 transition-colors"
+                    >
+                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
                   </div>
-                  <input
-                    type={showPassword ? "text" : "password"}
-                    value={password}
-                    onChange={e => setPassword(e.target.value)}
-                    placeholder="Enter your password"
-                    required
-                    className="w-full h-11 pl-10 pr-10 py-2 bg-white/80 border border-slate-200/80 rounded-xl text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:bg-white transition-all"
-                  />
+                </div>
+
+                {/* Remember Me */}
+                <div className="flex items-center">
+                  <label className="flex items-center gap-2 cursor-pointer group select-none">
+                    <input 
+                      type="checkbox" 
+                      checked={rememberMe}
+                      onChange={e => setRememberMe(e.target.checked)}
+                      className="sr-only"
+                    />
+                    <div className={`w-4 h-4 rounded border flex items-center justify-center transition-all ${rememberMe ? 'bg-blue-600 border-blue-600 text-white' : 'border-slate-300 bg-white group-hover:border-slate-400'}`}>
+                      {rememberMe && <Check className="w-3 h-3 stroke-[3]" />}
+                    </div>
+                    <span className="text-xs text-slate-500 font-medium group-hover:text-slate-700 transition-colors">
+                      Remember me
+                    </span>
+                  </label>
+                </div>
+
+                {/* Sign In Button */}
+                <Button
+                  type="submit"
+                  disabled={isLoggingIn}
+                  className="w-full h-11 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-bold rounded-xl flex items-center justify-center gap-2 text-xs uppercase tracking-wider transition-all hover:shadow-lg hover:shadow-blue-500/20 active:scale-[0.98] cursor-pointer"
+                >
+                  <Lock className="w-3.5 h-3.5" />
+                  <span>{isLoggingIn ? 'Authenticating...' : 'Sign In'}</span>
+                </Button>
+
+              </form>
+            ) : (
+              <motion.div
+                initial={{ opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                className="space-y-5"
+              >
+                <div className="text-center space-y-2">
+                  <div className="w-12 h-12 rounded-2xl bg-blue-50 border border-blue-100 text-blue-600 flex items-center justify-center mx-auto shadow-sm">
+                    <ShieldCheck className="w-6 h-6" />
+                  </div>
+                  <h2 className="text-lg font-extrabold text-slate-900 tracking-tight">
+                    {authStep === 'setup-2fa' ? 'Setup Google Authenticator' : 'Google Authenticator Verification'}
+                  </h2>
+                  <p className="text-xs text-slate-500 font-medium leading-relaxed">
+                    {authStep === 'setup-2fa'
+                      ? 'Scan the QR code below with Google Authenticator, then enter the 6-digit code to activate.'
+                      : `Enter the 6-digit verification code from Google Authenticator for ${pendingSuperAdmin?.email}`}
+                  </p>
+                </div>
+
+                {authStep === 'setup-2fa' && pendingSuperAdmin?.qrDataUrl && (
+                  <div className="bg-white/90 border border-slate-200/80 rounded-2xl p-4 flex flex-col items-center gap-3 shadow-sm">
+                    <img
+                      src={pendingSuperAdmin.qrDataUrl}
+                      alt="Google Authenticator QR Code"
+                      className="w-40 h-40 rounded-xl border border-slate-100"
+                    />
+                    <div className="w-full space-y-1.5">
+                      <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400 text-center flex items-center justify-center gap-1">
+                        <KeyRound className="w-3 h-3" /> Manual Setup Key
+                      </p>
+                      <div className="flex items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2">
+                        <code className="text-[11px] font-mono font-bold text-slate-700 tracking-wider break-all select-all">
+                          {formatSecretForDisplay(pendingSuperAdmin.secret)}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={handleCopySecret}
+                          className="p-1.5 rounded-lg bg-white border border-slate-200 text-slate-500 hover:text-blue-600 hover:border-blue-200 transition-colors shrink-0 cursor-pointer"
+                          title="Copy setup key"
+                        >
+                          {copiedSecret ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    handleVerifyOtp();
+                  }}
+                  className="space-y-4"
+                >
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between px-1">
+                      <label className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                        6-Digit Authenticator Code
+                      </label>
+                      <span className="text-[10px] font-bold text-blue-600 bg-blue-50 px-2 py-0.5 rounded-md border border-blue-100">
+                        Refreshes in {remainingSec}s
+                      </span>
+                    </div>
+                    <OtpInput
+                      value={otpCode}
+                      onChange={setOtpCode}
+                      onComplete={(completed) => handleVerifyOtp(completed)}
+                      disabled={isVerifyingOtp || Boolean(lockoutUntil && Date.now() < lockoutUntil)}
+                      variant="light"
+                    />
+                  </div>
+
+                  <Button
+                    type="submit"
+                    disabled={isVerifyingOtp || otpCode.length !== 6 || Boolean(lockoutUntil && Date.now() < lockoutUntil)}
+                    className="w-full h-11 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-bold rounded-xl flex items-center justify-center gap-2 text-xs uppercase tracking-wider transition-all hover:shadow-lg hover:shadow-blue-500/20 active:scale-[0.98] cursor-pointer"
+                  >
+                    <ShieldCheck className="w-4 h-4" />
+                    <span>
+                      {isVerifyingOtp
+                        ? 'Verifying...'
+                        : authStep === 'setup-2fa'
+                        ? 'Activate & Sign In'
+                        : 'Verify & Sign In'}
+                    </span>
+                  </Button>
+
                   <button
                     type="button"
-                    onClick={() => setShowPassword(!showPassword)}
-                    className="absolute inset-y-0 right-0 pr-3 flex items-center text-slate-400 hover:text-slate-600 transition-colors"
+                    onClick={handleCancel2FA}
+                    className="w-full py-2 text-xs font-bold text-slate-500 hover:text-slate-800 flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
                   >
-                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                    <span>Back to Login</span>
                   </button>
-                </div>
-              </div>
-
-              {/* Remember Me */}
-              <div className="flex items-center">
-                <label className="flex items-center gap-2 cursor-pointer group select-none">
-                  <input 
-                     type="checkbox" 
-                    checked={rememberMe}
-                    onChange={e => setRememberMe(e.target.checked)}
-                    className="sr-only"
-                  />
-                  <div className={`w-4 h-4 rounded border flex items-center justify-center transition-all ${rememberMe ? 'bg-blue-600 border-blue-600 text-white' : 'border-slate-300 bg-white group-hover:border-slate-400'}`}>
-                    {rememberMe && <Check className="w-3 h-3 stroke-[3]" />}
-                  </div>
-                  <span className="text-xs text-slate-500 font-medium group-hover:text-slate-700 transition-colors">
-                    Remember me
-                  </span>
-                </label>
-              </div>
-
-              {/* Sign In Button */}
-              <Button
-                type="submit"
-                disabled={isLoggingIn}
-                className="w-full h-11 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-bold rounded-xl flex items-center justify-center gap-2 text-xs uppercase tracking-wider transition-all hover:shadow-lg hover:shadow-blue-500/20 active:scale-[0.98] cursor-pointer"
-              >
-                <Lock className="w-3.5 h-3.5" />
-                <span>{isLoggingIn ? 'Authenticating...' : 'Sign In'}</span>
-              </Button>
-
-            </form>
+                </form>
+              </motion.div>
+            )}
 
             <div className="pt-6 border-t border-slate-200/50 text-center">
               <p className="text-[10px] text-slate-400 font-semibold tracking-wider uppercase leading-relaxed">

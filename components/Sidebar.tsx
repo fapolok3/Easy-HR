@@ -13,6 +13,7 @@ import {
   IconFingerprint 
 } from './Icons';
 import { useSession } from '../App';
+import { ShieldCheck } from 'lucide-react';
 
 interface NavItem {
   to: string;
@@ -82,6 +83,7 @@ const Sidebar = ({ isCollapsed }: { isCollapsed: boolean }) => {
     { to: '/admin/locked-portals', label: 'Suspended Portals', icon: IconXCircle },
     { to: '/admin/active-portals', label: 'Active Portals', icon: IconCheckCircle },
     { to: '/admin/billing-settings', label: 'Billing Settings', icon: IconSettings },
+    { to: '/admin/security', label: 'Security & 2FA', icon: ShieldCheck },
   ];
 
   const employeeNav: NavItem[] = [

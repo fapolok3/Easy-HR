@@ -598,6 +598,7 @@ const App = () => {
           <Route path="/admin/locked-portals" element={<Layout><AdminPanel activeTab="locked-portals" /></Layout>} />
           <Route path="/admin/active-portals" element={<Layout><AdminPanel activeTab="active-portals" /></Layout>} />
           <Route path="/admin/billing-settings" element={<Layout><AdminPanel activeTab="billing-settings" /></Layout>} />
+          <Route path="/admin/security" element={<Layout><AdminPanel activeTab="security" /></Layout>} />
           <Route path="*" element={<Navigate to="/admin/companies" replace />} />
         </>
       ) : session ? (

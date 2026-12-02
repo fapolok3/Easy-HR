@@ -18,13 +18,14 @@ import { Company, CompanyBilling, BillingPayment } from '../types';
 import { IconPlus, IconTrash, IconEdit, IconCheckCircle, IconAlertCircle, IconSettings, IconUsers, IconXCircle, IconFileText, IconChevronDown, IconChevronUp } from '../components/Icons';
 import { toast } from 'sonner';
 import { useSession } from '../App';
+import { SuperAdminSecurity } from '../components/SuperAdminSecurity';
 
 interface AdminPanelProps {
-  activeTab?: 'companies' | 'pending-payments' | 'locked-portals' | 'active-portals' | 'billing-settings';
+  activeTab?: 'companies' | 'pending-payments' | 'locked-portals' | 'active-portals' | 'billing-settings' | 'security';
 }
 
 const AdminPanel = ({ activeTab: routeActiveTab }: AdminPanelProps) => {
-  const [internalActiveTab, setInternalActiveTab] = useState<'companies' | 'pending-payments' | 'locked-portals' | 'active-portals' | 'billing-settings'>('companies');
+  const [internalActiveTab, setInternalActiveTab] = useState<'companies' | 'pending-payments' | 'locked-portals' | 'active-portals' | 'billing-settings' | 'security'>('companies');
   
   // Sync prop tab to internal state if provided
   const activeTab = routeActiveTab || internalActiveTab;
@@ -1060,6 +1061,9 @@ const AdminPanel = ({ activeTab: routeActiveTab }: AdminPanelProps) => {
 
         </div>
       )}
+
+      {/* SUB-MODULE 6: SUPER ADMIN SECURITY & 2FA */}
+      {activeTab === 'security' && <SuperAdminSecurity />}
 
       {/* Modal: New & Edit Company Info */}
       <Modal 
